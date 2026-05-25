@@ -1,0 +1,17 @@
+external_controller:
+  ros__parameters:
+    # CSM / source registration
+    server_name: control_server
+    csm_name: external_controller
+    channel_name: external_control
+    priority: 50
+    timeout_ms: 1000
+    disconnect_timeout_ms: 3000
+    send_rate_ms: 50             # publish interval (ms)
+    csm_status_timer_interval_ms: 1000
+
+    external_host_ip: ""
+    external_port: ""
+    external_id: ""
+    external_timeout_ms: 2000    # remote signal inactivity timeout (ms)
+    reconnect_ms: 2000           # IDClient reconnect / heartbeat interval (ms)
