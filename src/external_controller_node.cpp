@@ -16,20 +16,37 @@
  *  - Enforce an inactivity timeout that clears stale joystick data when the
  *    remote side goes silent.
  *
- * Parameters (see config/external_controller.yaml for defaults):
- *  server_name                  – Name of the target CSM server.
- *  csm_name                     – Name of this node's ControlSignalManager.
- *  channel_name                 – CSM channel used to publish Joy signals.
- *  priority                     – Source priority for CSM arbitration (0–127).
- *  timeout_ms                   – Control signal timeout in milliseconds.
- *  disconnect_timeout_ms        – Disconnect detection timeout in milliseconds.
- *  send_rate_ms                 – Publish period in milliseconds.
- *  csm_status_timer_interval_ms – CSM status reporting interval in milliseconds.
- *  external_host_ip             – IP address or hostname of the IDClient server.
- *  external_port                – TCP port of the IDClient server.
- *  external_id                  – Device ID used to register with the IDClient server.
- *  external_timeout_ms          – Remote signal inactivity timeout in milliseconds.
- *  reconnect_ms                 – IDClient reconnect / heartbeat interval in milliseconds.
+ * @par JSON wire format
+ * Each incoming IDClient message must be a UTF-8 JSON object with the
+ * following structure:
+ * @code{.json}
+ * {
+ *   "joys": [
+ *     { "frame_id": "joy0", "axes_offset": 0, "axes_length": 4,
+ *       "buttons_offset": 0, "buttons_length": 8 }
+ *   ],
+ *   "axes":    [0.0, 0.5, -0.3, 0.0],
+ *   "buttons": [0, 1, 0, 0, 0, 0, 0, 0]
+ * }
+ * @endcode
+ * Multiple joystick descriptors may appear in "joys"; each one slices its
+ * own view into the shared "axes" and "buttons" arrays via offset+length
+ * fields.
+ *
+ * @par Parameters (see config/external_controller.yaml for defaults)
+ *  - @b server_name                  Name of the target CSM server.
+ *  - @b csm_name                     Name of this node's ControlSignalManager.
+ *  - @b channel_name                 CSM channel used to publish Joy signals.
+ *  - @b priority                     Source priority for CSM arbitration (0–127).
+ *  - @b timeout_ms                   Control signal timeout in milliseconds.
+ *  - @b disconnect_timeout_ms        Disconnect detection timeout in milliseconds.
+ *  - @b send_rate_ms                 Publish period in milliseconds.
+ *  - @b csm_status_timer_interval_ms CSM status reporting interval in milliseconds.
+ *  - @b external_host_ip             IP address or hostname of the IDClient server.
+ *  - @b external_port                TCP port of the IDClient server.
+ *  - @b external_id                  Device ID used to register with the IDClient server.
+ *  - @b external_timeout_ms          Remote signal inactivity timeout in milliseconds.
+ *  - @b reconnect_ms                 IDClient reconnect / heartbeat interval in milliseconds.
  */
 
 #include <rclcpp/rclcpp.hpp>
@@ -60,23 +77,61 @@ using Joy   = sensor_msgs::msg::Joy;
 namespace CSC = rv2_interfaces::msg;
 
 using rv2_interfaces::ControlSignalManager;
-using rv2_interfaces::ControlSignalSource;
 
 
 // ── Joystick map entry ────────────────────────────────────────────────────────
 
+/**
+ * @brief Internal buffer entry for one decoded joystick device.
+ *
+ * Stored in ExternalControllerNode::joyMap_ keyed by `frame_id`.
+ * The @c is_new flag acts as a single-producer / single-consumer
+ * notification: set by the IDClient receive thread, cleared by the
+ * send timer callback after the message has been published.
+ */
 struct JoyEntry
 {
-    Joy  msg;      // latest Joy message
-    bool is_new = false;  // true when updated but not yet sent
+    Joy  msg;              ///< Latest decoded sensor_msgs/Joy message.
+    bool is_new = false;   ///< True when @c msg was updated but not yet published.
 };
 
 
 // ── Node ──────────────────────────────────────────────────────────────────────
 
+/**
+ * @brief Composable ROS 2 node that bridges an IDClient TCP connection to the
+ *        rv2 control stack as an external joystick (Joy) source.
+ *
+ * ExternalControllerNode owns two concurrent activities:
+ *  - An **IDClient lifecycle thread** (`idclientThread_`) that maintains a
+ *    persistent TCP connection to a remote ID server, decodes incoming JSON
+ *    frames, and stores them in a thread-safe joystick map.
+ *  - A **ROS 2 wall timer** (`sendTimer_`) that round-robins through the
+ *    joystick map and publishes new Joy messages via a ControlSignalSource.
+ *
+ * Registration with the target CSM is deferred by 500 ms after construction
+ * so that the executor is guaranteed to be spinning before the blocking
+ * service call is made.
+ *
+ * @note Requires a multi-threaded executor (component_container_mt) because
+ *       ControlSignalManager::registerSource() blocks waiting for a service
+ *       response, and that response callback must be dispatched concurrently.
+ */
 class ExternalControllerNode : public rclcpp::Node
 {
 public:
+    /**
+     * @brief Construct the node, declare all parameters, create the
+     *        ControlSignalManager, and schedule deferred initialisation.
+     *
+     * The constructor is intentionally lightweight: it only declares and reads
+     * parameters, creates the CSM (which advertises its two service servers
+     * immediately), and schedules a 500 ms one-shot timer that starts the
+     * deferred init thread. No blocking service calls are made here.
+     *
+     * @param options  Component options forwarded from the composable-node
+     *                 container (e.g. parameter overrides, remappings).
+     */
     explicit ExternalControllerNode(const rclcpp::NodeOptions & options)
         : Node("external_controller", options)
     {
@@ -137,6 +192,17 @@ public:
             });
     }
 
+    /**
+     * @brief Destroy the node, stopping all background threads in a safe order.
+     *
+     * Shutdown sequence:
+     *  1. Signal @c exitF_ so all loops and callbacks return immediately.
+     *  2. Join @c idclientThread_ (waits for the current connect/heartbeat cycle).
+     *  3. Destroy the IDClient (joins the receive thread; safe because @c this
+     *     is still alive at this point, so any in-flight `_onRecvMsg` call can
+     *     complete or return early via @c exitF_).
+     *  4. Join @c initThread_ in case registration was in progress.
+     */
     ~ExternalControllerNode()
     {
         exitF_.store(true);
@@ -158,6 +224,18 @@ public:
 private:
     // ── Deferred initialisation (runs in initThread_) ─────────────────────────
 
+    /**
+     * @brief Deferred initialisation — runs in @c initThread_.
+     *
+     * Registers the Joy ControlSignalSource with the target CSM (blocking
+     * service call), then creates the periodic send timer and starts the
+     * IDClient lifecycle thread.  If registration fails the function returns
+     * early and the node stays idle.
+     *
+     * @note Must not be called from within a ROS 2 executor callback because
+     *       the registration service call would deadlock a single-threaded
+     *       executor.
+     */
     void _init()
     {
         const std::string type = CSC::ControlSignalConst::CONTROL_SIGNAL_TYPE_JOY;
@@ -182,6 +260,14 @@ private:
             channelName_.c_str(), serverName_.c_str());
     }
 
+    /**
+     * @brief Build a ControlSignalInfo descriptor and call
+     *        ControlSignalManager::registerSource().
+     *
+     * @param channel  Channel name to register (used as the ROS topic name).
+     * @param type     ControlSignalConst type string (e.g. CONTROL_SIGNAL_TYPE_JOY).
+     * @return @c true on successful registration; @c false otherwise.
+     */
     bool _registerSource(const std::string & channel, const std::string & type)
     {
         CSC::ControlSignalInfo info;
@@ -210,6 +296,15 @@ private:
 
     // ── IDClient lifecycle thread ─────────────────────────────────────────────
 
+    /**
+     * @brief Entry point for @c idclientThread_.
+     *
+     * Loops until @c exitF_ is set.  On each iteration either attempts a
+     * fresh connection (@c _connectIDClient) or sends a heartbeat
+     * (@c _heartbeatIDClient) to maintain the existing connection.  Sleeps
+     * between iterations in 100 ms chunks so that @c exitF_ is polled
+     * frequently.
+     */
     void _idclientThreadFn()
     {
         while (!exitF_.load())
@@ -226,6 +321,15 @@ private:
         }
     }
 
+    /**
+     * @brief Attempt to create and connect an IDClient to the remote server.
+     *
+     * Creates an IDClient, registers the receive callback, calls
+     * @c connToServer() and @c regToServer(), then stores the connected
+     * client under @c idclientMtx_ if the server reports a successful
+     * connection.  All exceptions are caught so that @c _idclientThreadFn
+     * can retry on the next cycle.
+     */
     void _connectIDClient()
     {
         try {
@@ -261,6 +365,13 @@ private:
         }
     }
 
+    /**
+     * @brief Send a keep-alive heartbeat via the existing IDClient connection.
+     *
+     * Calls @c requestIDTableFromServer() under @c idclientMtx_.  On any
+     * IDClientException or unknown exception the client is destroyed so that
+     * the next @c _idclientThreadFn cycle attempts a fresh reconnect.
+     */
     void _heartbeatIDClient()
     {
         try {
@@ -278,6 +389,13 @@ private:
         }
     }
 
+    /**
+     * @brief Safely destroy the current IDClient, resetting @c idclientReady_.
+     *
+     * Moves the client pointer out of the guarded region before destroying it
+     * so the IDClient destructor (which joins its internal receive thread) does
+     * not run while @c idclientMtx_ is held.  Safe to call from any thread.
+     */
     void _destroyIDClient()
     {
         // Move the client out under the lock, then destroy it outside so the
@@ -294,6 +412,17 @@ private:
 
     // ── IDClient receive callback (IDClient receive thread) ───────────────────
 
+    /**
+     * @brief IDClient receive callback — called from the IDClient receive thread.
+     *
+     * Guards against shutdown (@c exitF_) and empty payloads, then forwards
+     * to @c _decodeAndStore().  This function is registered as the IDClient
+     * message handler and must be thread-safe.
+     *
+     * @param idc   Pointer to the IDClient that received the message.
+     * @param from  Sender ID string as reported by the ID server.
+     * @param msg   Raw UTF-8 payload received from the remote side.
+     */
     void _onRecvMsg(IDClient* idc, const std::string& from, const std::string& msg)
     {
         if (exitF_.load()) return;
@@ -301,6 +430,33 @@ private:
         _decodeAndStore(idc, from, msg);
     }
 
+    /**
+     * @brief Parse a JSON payload and store decoded Joy messages in @c joyMap_.
+     *
+     * Expected payload format:
+     * @code{.json}
+     * {
+     *   "joys": [ { "frame_id": "joy0",
+     *               "axes_offset": 0, "axes_length": 4,
+     *               "buttons_offset": 0, "buttons_length": 8 } ],
+     *   "axes":    [0.0, 0.5, -0.3, 0.0],
+     *   "buttons": [0, 1, 0, 0, 0, 0, 0, 0]
+     * }
+     * @endcode
+     *
+     * Each entry in "joys" describes one logical joystick device identified
+     * by @c frame_id.  Its axes and buttons are sliced out of the shared
+     * "axes" / "buttons" arrays using the provided offset + length fields.
+     * On successful decode, @c lastRecvTs_ is updated to reset the
+     * inactivity timeout.
+     *
+     * JSON parse errors and missing-key exceptions are caught and logged;
+     * partial data is discarded.
+     *
+     * @param idc   Unused — reserved for future per-device routing.
+     * @param from  Unused — reserved for future per-sender filtering.
+     * @param msg   Raw JSON string to parse.
+     */
     void _decodeAndStore(IDClient* /*idc*/, const std::string& /*from*/, const std::string& msg)
     {
         nlohmann::json j;
@@ -355,6 +511,20 @@ private:
 
     // ── Periodic publish (ROS executor thread) ────────────────────────────────
 
+    /**
+     * @brief Wall-timer callback that publishes one Joy message per tick.
+     *
+     * Called from the ROS 2 executor at @c sendRateMs_ intervals.
+     *
+     * Behaviour:
+     *  1. Checks remote signal inactivity: if no JSON frame was received within
+     *     @c extTimeoutMs_, @c joyMap_ is cleared and the cursor is reset.
+     *  2. Retrieves the CSM source for @c channelName_.
+     *  3. Round-robins through @c joyMap_, starting from @c nextJoyKey_,
+     *     and publishes the first entry whose @c is_new flag is set via
+     *     @c BaseControlSignalSource::sendErased().
+     *  4. If no new entry exists, the tick is skipped.
+     */
     void _sendTimerCb()
     {
         // Check remote signal timeout.
@@ -376,8 +546,6 @@ private:
 
         // Joy mode: round-robin through joyMap_, one device per tick.
         // Only sends entries flagged as new; skips stale ones.
-        auto* src = dynamic_cast<ControlSignalSource<Joy>*>(base.get());
-        if (!src) return;
         Joy joy;
         bool hasNew = false;
         {
@@ -408,45 +576,45 @@ private:
         }
         bool cmdOk = false;
         if (!hasNew) return;
-        src->send(joy, cmdOk);
+        base->sendErased(&joy, cmdOk);
     }
 
     // ── Parameters ────────────────────────────────────────────────────────────
-    std::string serverName_;
-    std::string csmName_;
-    std::string channelName_;
-    int8_t      priority_         = 50;
-    int64_t     timeoutNs_        = 2'000'000'000LL;
-    int64_t     disconnectNs_     = 10'000'000'000LL;
-    int64_t     sendRateMs_       = 50;
-    float       sendFreqHz_       = 20.0f;
+    std::string serverName_;              ///< Name of the target CSM (server_name param).
+    std::string csmName_;                 ///< This node's CSM name (csm_name param).
+    std::string channelName_;             ///< ROS topic / CSM channel name.
+    int8_t      priority_         = 50;   ///< Source priority for CSM arbitration (0–127).
+    int64_t     timeoutNs_        = 2'000'000'000LL;  ///< Control signal timeout (ns).
+    int64_t     disconnectNs_     = 10'000'000'000LL; ///< Auto-disconnect threshold (ns).
+    int64_t     sendRateMs_       = 50;   ///< Publish interval in milliseconds.
+    float       sendFreqHz_       = 20.0f;///< Derived publish frequency (Hz).
 
-    std::string extHost_;
-    std::string extPort_;
-    std::string extID_;
-    int64_t     extTimeoutMs_     = 2000;
-    int64_t     reconnectMs_      = 2000;
+    std::string extHost_;                 ///< IDClient server hostname or IP.
+    std::string extPort_;                 ///< IDClient server TCP port string.
+    std::string extID_;                   ///< Device ID used to register with the IDClient server.
+    int64_t     extTimeoutMs_     = 2000; ///< Remote signal inactivity timeout (ms).
+    int64_t     reconnectMs_      = 2000; ///< IDClient reconnect/heartbeat interval (ms).
 
     // ── CSM ───────────────────────────────────────────────────────────────────
-    std::unique_ptr<ControlSignalManager> csm_;
+    std::unique_ptr<ControlSignalManager> csm_; ///< Owns the local Source and handles registration.
 
     // ── IDClient state ────────────────────────────────────────────────────────
-    std::mutex              idclientMtx_;
-    std::unique_ptr<IDClient> idclient_;
-    std::atomic<bool>       idclientReady_{false};
+    std::mutex              idclientMtx_;        ///< Guards @c idclient_ and @c idclientReady_.
+    std::unique_ptr<IDClient> idclient_;         ///< Active IDClient connection (nullptr when disconnected).
+    std::atomic<bool>       idclientReady_{false}; ///< True when @c idclient_ is connected.
 
     // ── Shared joystick state ─────────────────────────────────────────────────
-    std::mutex                            swStateMtx_;
-    std::map<std::string, JoyEntry>       joyMap_;         // {frame_id → JoyEntry}
-    std::string                           nextJoyKey_;     // round-robin cursor
-    std::chrono::steady_clock::time_point lastRecvTs_;
+    std::mutex                            swStateMtx_; ///< Guards @c joyMap_, @c nextJoyKey_, @c lastRecvTs_.
+    std::map<std::string, JoyEntry>       joyMap_;     ///< Decoded joystick state keyed by frame_id.
+    std::string                           nextJoyKey_; ///< Round-robin cursor: key of the next map entry to send.
+    std::chrono::steady_clock::time_point lastRecvTs_; ///< Timestamp of the last successfully decoded JSON frame.
 
     // ── ROS timers & threads ──────────────────────────────────────────────────
-    rclcpp::TimerBase::SharedPtr sendTimer_;
-    rclcpp::TimerBase::SharedPtr initTimer_;
-    std::thread                  initThread_;
-    std::thread                  idclientThread_;
-    std::atomic<bool>            exitF_{false};
+    rclcpp::TimerBase::SharedPtr sendTimer_;     ///< Periodic Joy publish timer (created after registration).
+    rclcpp::TimerBase::SharedPtr initTimer_;     ///< One-shot 500 ms timer that launches @c initThread_.
+    std::thread                  initThread_;    ///< Runs @c _init() to perform deferred registration.
+    std::thread                  idclientThread_;///< Runs @c _idclientThreadFn() to manage the TCP connection.
+    std::atomic<bool>            exitF_{false};  ///< Set to @c true in the destructor to stop all threads.
 };
 
 RCLCPP_COMPONENTS_REGISTER_NODE(ExternalControllerNode)

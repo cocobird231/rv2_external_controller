@@ -1,0 +1,60 @@
+# Doxyfile — rv2_external_controller
+# Generated for use with Breathe/Sphinx integration.
+#
+# OUTPUT_DIRECTORY is intentionally omitted here; it is injected at build time
+# by build_docs.sh using the stdin-override pattern:
+#   ( cat Doxyfile ; echo "OUTPUT_DIRECTORY = <path>" ) | doxygen -
+# Do not run `doxygen Doxyfile` directly — use build_docs.sh instead.
+
+# ── Project ───────────────────────────────────────────────────────────────────
+PROJECT_NAME           = "rv2_external_controller"
+PROJECT_NUMBER         = 0.0.0
+PROJECT_BRIEF          = "ROS 2 composable node bridging an IDClient TCP connection to the rv2 control stack as an external joystick (Joy) source"
+
+# ── Input ─────────────────────────────────────────────────────────────────────
+INPUT                  = src
+FILE_PATTERNS          = *.h *.hpp *.cpp
+RECURSIVE              = YES
+
+# ── Extraction settings ───────────────────────────────────────────────────────
+EXTRACT_ALL            = YES
+EXTRACT_PRIVATE        = NO
+EXTRACT_STATIC         = YES
+EXTRACT_ANON_NSPACES   = NO
+HIDE_UNDOC_MEMBERS     = NO
+HIDE_UNDOC_CLASSES     = NO
+
+# ── Build ─────────────────────────────────────────────────────────────────────
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+GENERATE_XML           = YES      # Required for Breathe/Sphinx integration
+
+# ── HTML settings ─────────────────────────────────────────────────────────────
+HTML_OUTPUT            = html
+
+GENERATE_TREEVIEW      = YES
+
+# ── XML settings ──────────────────────────────────────────────────────────────
+XML_OUTPUT             = xml
+XML_PROGRAMLISTING     = YES
+
+# ── Source browser ────────────────────────────────────────────────────────────
+SOURCE_BROWSER         = YES
+INLINE_SOURCES         = NO
+STRIP_CODE_COMMENTS    = NO
+
+# ── Preprocessing ─────────────────────────────────────────────────────────────
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = NO
+
+# ── Diagrams (requires dot / Graphviz) ───────────────────────────────────────
+HAVE_DOT               = NO
+
+# ── Warnings ──────────────────────────────────────────────────────────────────
+WARN_IF_UNDOCUMENTED   = YES
+WARN_NO_PARAMDOC       = YES
+# Suppress the spurious "Unsupported xml/html tag" warnings that Doxygen emits
+# when it encounters standard-library angle-bracket includes (e.g. <string>)
+# inside preprocessed comment blocks. These are harmless false positives.
+WARN_AS_ERROR          = NO
+# WARN_LOGFILE is set by build_docs.sh at runtime via the stdin-override pattern.
